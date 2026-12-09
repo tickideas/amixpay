@@ -1,6 +1,7 @@
 const db = require('../db/knex');
 const { redisIncr, redisExpire, redisExists, redisSet } = require('../redis/client');
 const ApiError = require('../utils/ApiError');
+const currencyService = require('./currencyService');
 
 const RULES = {
   LARGE_AMOUNT: { threshold: 10000, severity: 'high', description: 'Transaction exceeds $10,000 threshold' },
@@ -8,16 +9,32 @@ const RULES = {
   VELOCITY_1HR: { maxTx: 20, window: 3600, severity: 'medium', description: 'More than 20 transactions in 1 hour' },
   DAILY_LIMIT: { maxAmount: 50000, severity: 'high', description: 'Daily transfer limit exceeded' },
   NEW_RECIPIENT: { severity: 'low', description: 'First-time transfer to this recipient' },
+  CONVERSION_FAILED: { severity: 'medium', description: 'Could not convert amount to USD for threshold check' },
 };
 
 const fraudService = {
   async evaluateTransaction({ userId, amount, currencyCode, recipientId, transactionId, ipAddress }) {
     const flags = [];
     let riskScore = 0;
+    let forceReview = false;
 
-    // Rule 1: Large amount
-    const amountUSD = currencyCode === 'USD' ? amount : amount; // TODO: convert to USD
-    if (parseFloat(amountUSD) >= RULES.LARGE_AMOUNT.threshold) {
+    // Rule 1: Large amount (threshold is in USD)
+    let amountUSD = amount;
+    if (currencyCode !== 'USD') {
+      try {
+        ({ amount: amountUSD } = await currencyService.convert(amount, currencyCode, 'USD'));
+      } catch (err) {
+        console.error('[Fraud] USD conversion failed:', err.message);
+        amountUSD = null;
+      }
+      if (!Number.isFinite(amountUSD)) amountUSD = null;
+    }
+    if (amountUSD === null) {
+      // Without a USD amount the threshold can't be checked; send to review
+      // rather than passing silently or blocking on an unconverted figure.
+      flags.push({ rule: 'CONVERSION_FAILED', severity: 'medium' });
+      forceReview = true;
+    } else if (parseFloat(amountUSD) >= RULES.LARGE_AMOUNT.threshold) {
       flags.push({ rule: 'LARGE_AMOUNT', severity: 'high' });
       riskScore += 40;
     }
@@ -71,7 +88,7 @@ const fraudService = {
       });
     }
 
-    return { riskScore, flags, shouldBlock: riskScore >= 100, requiresReview: riskScore >= 70 };
+    return { riskScore, flags, shouldBlock: riskScore >= 100, requiresReview: forceReview || riskScore >= 70 };
   },
 
   async createAlert({ userId, transactionId, riskScore, flags }) {
